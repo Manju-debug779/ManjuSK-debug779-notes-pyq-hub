@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Sign Up — Notes &amp; PYQ Hub{% endblock %}
+{% block content %}
+<section class="panel form-panel">
+  <h2>Create Student Account</h2>
+  <p class="form-sub">We will send a 6-digit verification code to your email address.</p>
+
+  <form method="post" action="{{ url_for('signup') }}">
+    <div class="field">
+      <label for="name">Full Name</label>
+      <input id="name" type="text" name="name" value="{{ name or '' }}" required />
+    </div>
+
+    <div class="field">
+      <label for="email">Email Address</label>
+      <input id="email" type="email" name="email" value="{{ email or '' }}" required />
+    </div>
+
+    <div class="field">
+      <label for="password">Password (at least 6 characters)</label>
+      <input id="password" type="password" name="password" minlength="6" required />
+    </div>
+
+    <button type="submit" class="btn btn-primary">Send Verification Code</button>
+  </form>
+</section>
+{% endblock %}

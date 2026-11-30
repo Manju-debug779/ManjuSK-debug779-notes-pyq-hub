@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Admin Login — Notes &amp; PYQ Hub{% endblock %}
+{% block content %}
+<section class="panel form-panel">
+  <h2>Administrator Login</h2>
+  <p class="form-sub">Sign in to add subjects, upload Notes/PYQs, and manage resources.</p>
+
+  <form method="post" action="{{ url_for('admin_login') }}">
+    <input type="hidden" name="next" value="{{ next_url }}" />
+
+    <div class="field">
+      <label for="username">Username</label>
+      <input id="username" type="text" name="username" required autofocus />
+    </div>
+
+    <div class="field">
+      <label for="password">Password</label>
+      <input id="password" type="password" name="password" required />
+    </div>
+
+    <button type="submit" class="btn btn-primary">Login</button>
+  </form>
+</section>
+{% endblock %}
