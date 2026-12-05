@@ -8,6 +8,7 @@ from flask import (
     Flask,
     flash,
     g,
+    jsonify,
     redirect,
     render_template,
     request,
@@ -51,9 +52,16 @@ DEFAULT_SUBJECTS = [
     ("BCA", "Data Structures", "BCA505", "Sem 5"),
 ]
 
+DEFAULT_INSTITUTIONAL_USERS = [
+    ("Dr. S. Kulkarni", "principal@campus.edu", "Principal@123", "principal"),
+    ("Prof. Anand Shetty", "hod@campus.edu", "Hod@12345", "hod"),
+    ("Prof. Kavita Rao", "staff@campus.edu", "Staff@123", "staff"),
+]
+
 STAFF_ROLES = {"staff", "hod", "principal"}
 INSTITUTIONAL_ROLES = {"staff", "hod", "principal", "admin"}
 SEMESTER_OPTIONS = ["Sem 1", "Sem 2", "Sem 3", "Sem 4", "Sem 5", "Sem 6"]
+FEE_CATEGORIES = ["University Fees", "Exam Fees", "Event Fees"]
 
 OTP_TTL_SECONDS = 600
 BREVO_SEND_EMAIL_URL = "https://api.brevo.com/v3/smtp/email"
@@ -121,6 +129,20 @@ def init_db() -> None:
                         "INSERT INTO subjects (course_id, name, code, semester) VALUES (?, ?, ?, ?)",
                         (row[0], subj_name, subj_code, sem),
                     )
+
+        staff_count = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE role IN ('staff', 'hod', 'principal')"
+        ).fetchone()[0]
+        if staff_count == 0:
+            for name, email, raw_pw, role in DEFAULT_INSTITUTIONAL_USERS:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO users (name, email, password_hash, role, is_verified)
+                    VALUES (?, ?, ?, ?, 1)
+                    """,
+                    (name, email.lower(), generate_password_hash(raw_pw), role),
+                )
+
         conn.commit()
 
 
@@ -128,6 +150,10 @@ def current_role() -> str | None:
     if session.get("is_admin") or session.get("user_role") == "admin":
         return "admin"
     return session.get("user_role")
+
+
+def is_authenticated() -> bool:
+    return current_role() is not None
 
 
 def is_admin_logged_in() -> bool:
@@ -138,14 +164,22 @@ def is_institutional_user() -> bool:
     return current_role() in INSTITUTIONAL_ROLES
 
 
+def login_required(view_func):
+    @wraps(view_func)
+    def wrapped_view(*args, **kwargs):
+        if not is_authenticated():
+            flash("Please sign in to access your portal.", "error")
+            return redirect(url_for("student_login", next=request.path))
+        return view_func(*args, **kwargs)
+
+    return wrapped_view
+
+
 def admin_required(view_func):
     @wraps(view_func)
     def wrapped_view(*args, **kwargs):
         if not is_admin_logged_in():
-            flash(
-                "Please log in as an administrator to perform this action.",
-                "error",
-            )
+            flash("Please log in as an administrator to perform this action.", "error")
             return redirect(url_for("admin_login", next=request.path))
         return view_func(*args, **kwargs)
 
@@ -160,7 +194,7 @@ def institutional_required(view_func):
                 "Please log in as Staff, HOD, Principal, or Admin to perform this action.",
                 "error",
             )
-            return redirect(url_for("staff_login", next=request.path))
+            return redirect(url_for("institutional_login", next=request.path))
         return view_func(*args, **kwargs)
 
     return wrapped_view
@@ -186,7 +220,7 @@ def send_otp_email(to_email: str, name: str, otp_code: str) -> None:
         or os.environ.get("MAIL_USERNAME")
         or "manjunatha65564@gmail.com"
     ).strip()
-    sender_name = os.environ.get("MAIL_SENDER_NAME", "CampusConnect Hub").strip()
+    sender_name = os.environ.get("MAIL_SENDER_NAME", "CampusConnect").strip()
 
     if not api_key:
         raise RuntimeError("BREVO_API_KEY must be configured in environment variables.")
@@ -203,15 +237,15 @@ def send_otp_email(to_email: str, name: str, otp_code: str) -> None:
     payload = {
         "sender": {"name": sender_name, "email": sender_email},
         "to": [{"email": to_email, "name": name}],
-        "subject": "Your Verification Code — CampusConnect Hub",
+        "subject": "Your Verification Code — CampusConnect",
         "textContent": (
             f"Hi {name},\n\n"
-            f"Your 6-digit account verification code is: {otp_code}\n"
+            f"Your 6-digit verification code is: {otp_code}\n"
             f"This code expires in 10 minutes.\n"
         ),
         "htmlContent": (
             f"<p>Hi {name},</p>"
-            f"<p>Your 6-digit account verification code is: <strong>{otp_code}</strong></p>"
+            f"<p>Your 6-digit verification code is: <strong>{otp_code}</strong></p>"
             f"<p>This code expires in 10 minutes.</p>"
         ),
     }
@@ -239,18 +273,655 @@ def handle_large_file(error):
 @app.context_processor
 def inject_globals():
     return {
+        "is_authenticated": is_authenticated(),
         "is_admin": is_admin_logged_in(),
         "is_institutional": is_institutional_user(),
         "current_role": current_role(),
         "current_user_name": session.get("user_name"),
+        "current_user_email": session.get("user_email"),
         "current_course_code": session.get("course_code"),
         "current_semester": session.get("semester"),
         "semester_options": SEMESTER_OPTIONS,
+        "fee_categories": FEE_CATEGORIES,
     }
 
 
+@app.route("/api/institutional-accounts")
+def api_institutional_accounts():
+    role = (request.args.get("role") or "").strip().lower()
+    db = get_db()
+    if role in STAFF_ROLES:
+        rows = db.execute(
+            """
+            SELECT id, name, email, role
+            FROM users
+            WHERE role = ? AND is_verified = 1
+            ORDER BY name ASC
+            """,
+            (role,),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            """
+            SELECT id, name, email, role
+            FROM users
+            WHERE role IN ('staff', 'hod', 'principal') AND is_verified = 1
+            ORDER BY role ASC, name ASC
+            """,
+        ).fetchall()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/login", methods=["GET", "POST"])
+def student_login():
+    if is_authenticated():
+        return redirect(url_for("index"))
+
+    db = get_db()
+    next_url = request.args.get("next") or request.form.get("next") or url_for("index")
+
+    if request.method == "POST":
+        email = (request.form.get("email") or "").strip().lower()
+        password = request.form.get("password") or ""
+
+        user = db.execute(
+            """
+            SELECT u.id, u.name, u.email, u.password_hash, u.role, u.course_id, u.semester, u.is_verified,
+                   c.code AS course_code
+            FROM users u
+            LEFT JOIN courses c ON u.course_id = c.id
+            WHERE u.email = ?
+            """,
+            (email,),
+        ).fetchone()
+
+        if (
+            user
+            and user["role"] == "student"
+            and user["is_verified"] == 1
+            and check_password_hash(user["password_hash"], password)
+        ):
+            session.clear()
+            session["user_id"] = user["id"]
+            session["user_name"] = user["name"]
+            session["user_email"] = user["email"]
+            session["user_role"] = "student"
+            session["course_id"] = user["course_id"]
+            session["course_code"] = user["course_code"]
+            session["semester"] = user["semester"]
+            flash(
+                f"Welcome back, {user['name']} ({user['course_code'] or ''} {user['semester'] or ''})!",
+                "success",
+            )
+            return redirect(next_url)
+
+        flash("Invalid student email/password or account not yet verified.", "error")
+
+    institutional_accounts = db.execute(
+        """
+        SELECT id, name, email, role
+        FROM users
+        WHERE role = 'hod' AND is_verified = 1
+        ORDER BY name ASC
+        """
+    ).fetchall()
+
+    return render_template(
+        "login.html",
+        next_url=next_url,
+        institutional_accounts=institutional_accounts,
+    )
+
+
+@app.route("/signup", methods=["GET", "POST"])
+@app.route("/register", methods=["GET", "POST"])
+def signup():
+    db = get_db()
+    courses = db.execute("SELECT * FROM courses ORDER BY code ASC").fetchall()
+
+    if request.method == "POST":
+        name = (request.form.get("name") or "").strip()
+        email = (request.form.get("email") or "").strip().lower()
+        password = request.form.get("password") or ""
+        course_id_raw = (request.form.get("course_id") or "").strip()
+        semester = (request.form.get("semester") or "").strip()
+
+        if (
+            not name
+            or not email
+            or len(password) < 6
+            or not course_id_raw.isdigit()
+            or semester not in SEMESTER_OPTIONS
+        ):
+            flash(
+                "Please enter your full name, valid email, password (6+ chars), course, and semester.",
+                "error",
+            )
+            return render_template(
+                "register.html",
+                courses=courses,
+                name=name,
+                email=email,
+                selected_course_id=course_id_raw,
+                selected_semester=semester,
+            )
+
+        course_id = int(course_id_raw)
+        otp_code, expires_at = generate_otp()
+        pw_hash = generate_password_hash(password)
+
+        existing = db.execute(
+            "SELECT id, is_verified FROM users WHERE email = ?", (email,)
+        ).fetchone()
+
+        if existing and existing["is_verified"] == 1:
+            flash("An account with this email is already verified. Please sign in.", "error")
+            return redirect(url_for("student_login"))
+
+        try:
+            if existing:
+                db.execute(
+                    """
+                    UPDATE users
+                    SET name = ?, password_hash = ?, course_id = ?, semester = ?, otp_code = ?, otp_expires_at = ?
+                    WHERE id = ?
+                    """,
+                    (name, pw_hash, course_id, semester, otp_code, expires_at, existing["id"]),
+                )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO users (name, email, password_hash, role, course_id, semester, is_verified, otp_code, otp_expires_at)
+                    VALUES (?, ?, ?, 'student', ?, ?, 0, ?, ?)
+                    """,
+                    (name, email, pw_hash, course_id, semester, otp_code, expires_at),
+                )
+            db.commit()
+            send_otp_email(email, name, otp_code)
+        except Exception as exc:
+            flash(f"Could not send verification email: {exc}", "error")
+            return render_template("register.html", courses=courses, name=name, email=email)
+
+        session["pending_email"] = email
+        flash("We sent a 6-digit verification code to your email.", "success")
+        return redirect(url_for("verify_otp"))
+
+    return render_template("register.html", courses=courses)
+
+
+@app.route("/verify-otp", methods=["GET", "POST"])
+def verify_otp():
+    email = session.get("pending_email")
+    if not email:
+        flash("Please complete registration first.", "error")
+        return redirect(url_for("signup"))
+
+    if request.method == "POST":
+        entered_otp = (request.form.get("otp") or "").strip()
+        db = get_db()
+        user = db.execute(
+            """
+            SELECT u.id, u.name, u.email, u.role, u.course_id, u.semester, u.otp_code, u.otp_expires_at,
+                   c.code AS course_code
+            FROM users u
+            LEFT JOIN courses c ON u.course_id = c.id
+            WHERE u.email = ?
+            """,
+            (email,),
+        ).fetchone()
+
+        now = int(time.time())
+        if not user or not user["otp_code"] or not user["otp_expires_at"]:
+            flash("No active verification code found. Request a new code.", "error")
+            return render_template("verify_otp.html", email=email)
+
+        if now > int(user["otp_expires_at"]):
+            flash("Verification code has expired. Click Resend Code.", "error")
+            return render_template("verify_otp.html", email=email)
+
+        if not secrets.compare_digest(entered_otp, str(user["otp_code"])):
+            flash("Invalid verification code. Please check and try again.", "error")
+            return render_template("verify_otp.html", email=email)
+
+        db.execute(
+            "UPDATE users SET is_verified = 1, otp_code = NULL, otp_expires_at = NULL WHERE id = ?",
+            (user["id"],),
+        )
+        db.commit()
+
+        session.clear()
+        session["user_id"] = user["id"]
+        session["user_name"] = user["name"]
+        session["user_email"] = user["email"]
+        session["user_role"] = user["role"]
+        session["course_id"] = user["course_id"]
+        session["course_code"] = user["course_code"]
+        session["semester"] = user["semester"]
+        flash("Email verified! Welcome to CampusConnect.", "success")
+        return redirect(url_for("index"))
+
+    return render_template("verify_otp.html", email=email)
+
+
+@app.route("/resend-otp", methods=["POST"])
+def resend_otp():
+    email = session.get("pending_email")
+    if not email:
+        return redirect(url_for("signup"))
+
+    db = get_db()
+    user = db.execute(
+        "SELECT id, name FROM users WHERE email = ?", (email,)
+    ).fetchone()
+    if not user:
+        return redirect(url_for("signup"))
+
+    otp_code, expires_at = generate_otp()
+    try:
+        db.execute(
+            "UPDATE users SET otp_code = ?, otp_expires_at = ? WHERE id = ?",
+            (otp_code, expires_at, user["id"]),
+        )
+        db.commit()
+        send_otp_email(email, user["name"], otp_code)
+        flash("A new 6-digit verification code has been sent.", "success")
+    except Exception as exc:
+        flash(f"Failed to resend verification code: {exc}", "error")
+
+    return redirect(url_for("verify_otp"))
+
+
+@app.route("/institutional/login", methods=["GET", "POST"])
+@app.route("/staff/login", methods=["GET", "POST"])
+def institutional_login():
+    db = get_db()
+    next_url = request.args.get("next") or request.form.get("next") or url_for("index")
+
+    selected_role = (request.args.get("role") or request.form.get("role") or "HOD").strip()
+    role_key = selected_role.lower()
+    if role_key not in STAFF_ROLES:
+        role_key = "hod"
+        selected_role = "HOD"
+
+    accounts = db.execute(
+        """
+        SELECT id, name, email, role
+        FROM users
+        WHERE role = ? AND is_verified = 1
+        ORDER BY name ASC
+        """,
+        (role_key,),
+    ).fetchall()
+
+    selected_email = (
+        request.form.get("account_email") or request.form.get("email") or ""
+    ).strip().lower()
+    action = (request.form.get("action") or "login").strip()
+
+    if request.method == "POST":
+        if action in ("send_otp", "reset_otp"):
+            if not selected_email:
+                flash("Please select a registered institutional email.", "error")
+            else:
+                user = db.execute(
+                    "SELECT id, name, email, role FROM users WHERE email = ? AND role IN ('staff', 'hod', 'principal')",
+                    (selected_email,),
+                ).fetchone()
+                if not user:
+                    flash("No institutional account found with that email.", "error")
+                else:
+                    otp_code, expires_at = generate_otp()
+                    try:
+                        db.execute(
+                            "UPDATE users SET otp_code = ?, otp_expires_at = ? WHERE id = ?",
+                            (otp_code, expires_at, user["id"]),
+                        )
+                        db.commit()
+                        send_otp_email(user["email"], user["name"], otp_code)
+                        session["pending_email"] = user["email"]
+                        flash("Verification OTP sent to your registered email.", "success")
+                        return redirect(url_for("verify_otp"))
+                    except Exception as exc:
+                        flash(f"Could not send OTP: {exc}", "error")
+        else:
+            password = request.form.get("password") or ""
+            user = db.execute(
+                """
+                SELECT id, name, email, password_hash, role, is_verified
+                FROM users
+                WHERE email = ?
+                """,
+                (selected_email,),
+            ).fetchone()
+
+            if (
+                user
+                and user["role"] == role_key
+                and user["is_verified"] == 1
+                and check_password_hash(user["password_hash"], password)
+            ):
+                session.clear()
+                session["user_id"] = user["id"]
+                session["user_name"] = user["name"]
+                session["user_email"] = user["email"]
+                session["user_role"] = user["role"]
+                flash(f"Signed in as {user['role'].upper()} — {user['name']}.", "success")
+                return redirect(next_url)
+
+            flash("Invalid institutional account, role, or password.", "error")
+
+    return render_template(
+        "institutional_login.html",
+        next_url=next_url,
+        selected_role=selected_role,
+        accounts=accounts,
+        selected_email=selected_email,
+    )
+
+
+@app.route("/admin/login", methods=["GET", "POST"])
+def admin_login():
+    next_url = request.args.get("next") or request.form.get("next") or url_for("index")
+    if request.method == "POST":
+        username = (request.form.get("username") or "").strip()
+        password = request.form.get("password") or ""
+
+        expected_user = (
+            os.environ.get("ADMIN_USERNAME")
+            or os.environ.get("ROOT_ADMIN_EMAIL")
+            or "admin"
+        ).strip()
+        expected_pass = (
+            os.environ.get("ADMIN_PASSWORD")
+            or os.environ.get("ROOT_ADMIN_PASSWORD")
+            or "admin123"
+        )
+
+        if username == expected_user and password == expected_pass:
+            session.clear()
+            session["is_admin"] = True
+            session["user_name"] = username
+            session["user_email"] = os.environ.get("ROOT_ADMIN_EMAIL", username)
+            session["user_role"] = "admin"
+            flash("Logged in as Administrator.", "success")
+            return redirect(next_url)
+
+        flash("Invalid administrator credentials.", "error")
+
+    return render_template("admin_login.html", next_url=next_url)
+
+
+@app.route("/logout", methods=["POST"])
+@app.route("/admin/logout", methods=["POST"])
+def logout():
+    session.clear()
+    flash("You have been logged out.", "success")
+    return redirect(url_for("student_login"))
+
+
 @app.route("/")
+@login_required
 def index():
+    db = get_db()
+    role = current_role()
+    student_email = (session.get("user_email") or "").strip().lower()
+    student_course_id = session.get("course_id")
+    student_semester = session.get("semester")
+    is_scoped_student = (
+        role == "student" and bool(student_course_id) and bool(student_semester)
+    )
+
+    courses = db.execute("SELECT * FROM courses ORDER BY code ASC").fetchall()
+
+    if is_scoped_student:
+        notices = db.execute(
+            """
+            SELECT n.*, c.code AS course_code
+            FROM notices n
+            LEFT JOIN courses c ON n.course_id = c.id
+            WHERE n.audience_type = 'ALL'
+               OR (n.audience_type = 'COURSE' AND n.course_id = ?)
+               OR (n.audience_type = 'COURSE_SEM' AND n.course_id = ? AND n.semester = ?)
+            ORDER BY n.created_at DESC, n.id DESC
+            """,
+            (student_course_id, student_course_id, student_semester),
+        ).fetchall()
+    else:
+        notices = db.execute(
+            """
+            SELECT n.*, c.code AS course_code
+            FROM notices n
+            LEFT JOIN courses c ON n.course_id = c.id
+            ORDER BY n.created_at DESC, n.id DESC
+            """
+        ).fetchall()
+
+    if role == "student":
+        marks = db.execute(
+            """
+            SELECT m.*, c.code AS course_code
+            FROM internal_marks m
+            JOIN courses c ON m.course_id = c.id
+            WHERE m.student_email = ?
+            ORDER BY m.id DESC
+            """,
+            (student_email,),
+        ).fetchall()
+        attendance_rows = db.execute(
+            """
+            SELECT a.*, c.code AS course_code
+            FROM attendance_records a
+            JOIN courses c ON a.course_id = c.id
+            WHERE a.student_email = ?
+            ORDER BY a.id DESC
+            """,
+            (student_email,),
+        ).fetchall()
+    else:
+        marks = db.execute(
+            """
+            SELECT m.*, c.code AS course_code
+            FROM internal_marks m
+            JOIN courses c ON m.course_id = c.id
+            ORDER BY m.id DESC
+            """
+        ).fetchall()
+        attendance_rows = db.execute(
+            """
+            SELECT a.*, c.code AS course_code
+            FROM attendance_records a
+            JOIN courses c ON a.course_id = c.id
+            ORDER BY a.id DESC
+            """
+        ).fetchall()
+
+    if is_scoped_student:
+        fees = db.execute(
+            """
+            SELECT f.*, c.code AS course_code
+            FROM fee_items f
+            LEFT JOIN courses c ON f.course_id = c.id
+            WHERE (f.course_id IS NULL OR f.course_id = ?)
+              AND (f.semester IS NULL OR f.semester = '' OR f.semester = ?)
+            ORDER BY f.id DESC
+            """,
+            (student_course_id, student_semester),
+        ).fetchall()
+    else:
+        fees = db.execute(
+            """
+            SELECT f.*, c.code AS course_code
+            FROM fee_items f
+            LEFT JOIN courses c ON f.course_id = c.id
+            ORDER BY f.id DESC
+            """
+        ).fetchall()
+
+    paid_fee_ids = set()
+    if student_email:
+        paid_rows = db.execute(
+            "SELECT fee_id FROM fee_payments WHERE student_email = ?",
+            (student_email,),
+        ).fetchall()
+        paid_fee_ids = {r["fee_id"] for r in paid_rows}
+
+    return render_template(
+        "index.html",
+        courses=courses,
+        notices=notices,
+        marks=marks,
+        attendance_rows=attendance_rows,
+        fees=fees,
+        paid_fee_ids=paid_fee_ids,
+        is_scoped_student=is_scoped_student,
+    )
+
+
+@app.route("/admin/add-internal", methods=["POST"])
+@admin_required
+def admin_add_internal():
+    db = get_db()
+    student_email = (request.form.get("student_email") or "").strip().lower()
+    course_id_raw = (request.form.get("course_id") or "").strip()
+    semester = (request.form.get("semester") or "").strip()
+    subject_name = (request.form.get("subject_name") or "").strip()
+    marks_raw = (request.form.get("marks_obtained") or "").strip()
+    max_raw = (request.form.get("max_marks") or "50").strip()
+
+    try:
+        marks_val = float(marks_raw)
+        max_val = float(max_raw)
+    except ValueError:
+        marks_val = -1
+        max_val = 0
+
+    if (
+        not student_email
+        or not course_id_raw.isdigit()
+        or semester not in SEMESTER_OPTIONS
+        or not subject_name
+        or marks_val < 0
+        or max_val <= 0
+    ):
+        flash("Please fill valid internal marks details.", "error")
+        return redirect(url_for("index"))
+
+    db.execute(
+        """
+        INSERT INTO internal_marks (student_email, course_id, semester, subject_name, marks_obtained, max_marks)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (student_email, int(course_id_raw), semester, subject_name, marks_val, max_val),
+    )
+    db.commit()
+    flash("Internal marks saved.", "success")
+    return redirect(url_for("index"))
+
+
+@app.route("/admin/add-attendance", methods=["POST"])
+@admin_required
+def admin_add_attendance():
+    db = get_db()
+    student_email = (request.form.get("student_email") or "").strip().lower()
+    course_id_raw = (request.form.get("course_id") or "").strip()
+    semester = (request.form.get("semester") or "").strip()
+    subject_name = (request.form.get("subject_name") or "").strip()
+    attended_raw = (request.form.get("attended_classes") or "").strip()
+    total_raw = (request.form.get("total_classes") or "").strip()
+
+    if (
+        not student_email
+        or not course_id_raw.isdigit()
+        or semester not in SEMESTER_OPTIONS
+        or not subject_name
+        or not attended_raw.isdigit()
+        or not total_raw.isdigit()
+        or int(total_raw) <= 0
+    ):
+        flash("Please fill valid attendance details.", "error")
+        return redirect(url_for("index"))
+
+    db.execute(
+        """
+        INSERT INTO attendance_records (student_email, course_id, semester, subject_name, attended_classes, total_classes)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            student_email,
+            int(course_id_raw),
+            semester,
+            subject_name,
+            int(attended_raw),
+            int(total_raw),
+        ),
+    )
+    db.commit()
+    flash("Attendance record saved.", "success")
+    return redirect(url_for("index"))
+
+
+@app.route("/admin/add-fee", methods=["POST"])
+@admin_required
+def admin_add_fee():
+    db = get_db()
+    title = (request.form.get("title") or "").strip()
+    fee_category = (request.form.get("fee_category") or "").strip()
+    amount_raw = (request.form.get("amount") or "").strip()
+    course_id_raw = (request.form.get("course_id") or "").strip()
+    semester = (request.form.get("semester") or "").strip()
+    due_date = (request.form.get("due_date") or "").strip()
+
+    try:
+        amount_val = float(amount_raw)
+    except ValueError:
+        amount_val = 0
+
+    if not title or fee_category not in FEE_CATEGORIES or amount_val <= 0:
+        flash("Please provide fee title, category (University/Exam/Event), and valid amount.", "error")
+        return redirect(url_for("index"))
+
+    course_id = int(course_id_raw) if course_id_raw.isdigit() else None
+    sem_val = semester if semester in SEMESTER_OPTIONS else None
+
+    db.execute(
+        """
+        INSERT INTO fee_items (title, fee_category, amount, course_id, semester, due_date)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (title, fee_category, amount_val, course_id, sem_val, due_date or None),
+    )
+    db.commit()
+    flash(f"{fee_category} item added.", "success")
+    return redirect(url_for("index"))
+
+
+@app.route("/fees/pay/<int:fee_id>", methods=["POST"])
+@login_required
+def pay_fee(fee_id: int):
+    db = get_db()
+    student_email = (session.get("user_email") or "").strip().lower()
+    student_name = session.get("user_name") or "User"
+
+    fee = db.execute("SELECT id, title FROM fee_items WHERE id = ?", (fee_id,)).fetchone()
+    if not fee:
+        flash("Fee item not found.", "error")
+        return redirect(url_for("index"))
+
+    db.execute(
+        """
+        INSERT OR IGNORE INTO fee_payments (fee_id, student_email, student_name)
+        VALUES (?, ?, ?)
+        """,
+        (fee_id, student_email, student_name),
+    )
+    db.commit()
+    flash(f"Payment completed for '{fee['title']}'.", "success")
+    return redirect(url_for("index"))
+
+
+@app.route("/pyq-hub")
+@login_required
+def pyq_hub():
     db = get_db()
     role = current_role()
     student_course_id = session.get("course_id")
@@ -265,10 +936,6 @@ def index():
     subject_id = (request.args.get("subject_id") or "").strip()
     res_type = (request.args.get("type") or "").strip()
     year = (request.args.get("year") or "").strip()
-    sort = (request.args.get("sort") or "newest").strip()
-
-    notice_course_filter = (request.args.get("notice_course_id") or "").strip()
-    notice_sem_filter = (request.args.get("notice_semester") or "").strip()
 
     courses = db.execute("SELECT * FROM courses ORDER BY code ASC").fetchall()
 
@@ -358,67 +1025,15 @@ def index():
         query += " AND r.year = ?"
         params.append(int(year))
 
-    sort_map = {
-        "newest": "r.created_at DESC, r.id DESC",
-        "oldest": "r.created_at ASC, r.id ASC",
-        "upvotes": "r.upvotes DESC, r.created_at DESC",
-    }
-    query += f" ORDER BY {sort_map.get(sort, sort_map['newest'])}"
+    query += " ORDER BY r.created_at DESC, r.id DESC"
     resources = db.execute(query, params).fetchall()
 
-    total_count = len(resources)
-    notes_count = sum(1 for r in resources if r["resource_type"] == "Notes")
-    pyq_count = sum(1 for r in resources if r["resource_type"] == "PYQ")
-    stats_row = {
-        "total_count": total_count,
-        "notes_count": notes_count,
-        "pyq_count": pyq_count,
-    }
-
-    if is_scoped_student:
-        notices = db.execute(
-            """
-            SELECT n.*, c.code AS course_code
-            FROM notices n
-            LEFT JOIN courses c ON n.course_id = c.id
-            WHERE n.audience_type = 'ALL'
-               OR (n.audience_type = 'COURSE' AND n.course_id = ?)
-               OR (n.audience_type = 'COURSE_SEM' AND n.course_id = ? AND n.semester = ?)
-            ORDER BY n.created_at DESC, n.id DESC
-            """,
-            (student_course_id, student_course_id, student_semester),
-        ).fetchall()
-    else:
-        notice_sql = """
-            SELECT n.*, c.code AS course_code
-            FROM notices n
-            LEFT JOIN courses c ON n.course_id = c.id
-            WHERE 1=1
-        """
-        notice_params = []
-        if notice_course_filter == "ALL":
-            notice_sql += " AND n.audience_type = 'ALL'"
-        elif notice_course_filter.isdigit():
-            notice_sql += " AND (n.audience_type = 'ALL' OR n.course_id = ?)"
-            notice_params.append(int(notice_course_filter))
-            if notice_sem_filter in SEMESTER_OPTIONS:
-                notice_sql += " AND (n.semester IS NULL OR n.semester = ?)"
-                notice_params.append(notice_sem_filter)
-        elif notice_sem_filter in SEMESTER_OPTIONS:
-            notice_sql += " AND (n.semester IS NULL OR n.semester = ?)"
-            notice_params.append(notice_sem_filter)
-
-        notice_sql += " ORDER BY n.created_at DESC, n.id DESC"
-        notices = db.execute(notice_sql, notice_params).fetchall()
-
     return render_template(
-        "index.html",
+        "pyq_hub.html",
         resources=resources,
         subjects=subjects,
         courses=courses,
-        notices=notices,
         years=years,
-        stats=stats_row,
         is_scoped_student=is_scoped_student,
         filters={
             "q": q,
@@ -427,276 +1042,8 @@ def index():
             "subject_id": subject_id,
             "type": res_type,
             "year": year,
-            "sort": sort,
-            "notice_course_id": notice_course_filter,
-            "notice_semester": notice_sem_filter,
         },
     )
-
-
-@app.route("/admin/login", methods=["GET", "POST"])
-def admin_login():
-    next_url = request.args.get("next") or request.form.get("next") or url_for("index")
-    if request.method == "POST":
-        username = (request.form.get("username") or "").strip()
-        password = request.form.get("password") or ""
-
-        expected_user = os.environ.get("ADMIN_USERNAME", "admin")
-        expected_pass = os.environ.get("ADMIN_PASSWORD", "admin123")
-
-        if username == expected_user and password == expected_pass:
-            session.clear()
-            session["is_admin"] = True
-            session["user_name"] = username
-            session["user_role"] = "admin"
-            flash("Logged in as Administrator.", "success")
-            return redirect(next_url)
-
-        flash("Invalid administrator credentials.", "error")
-
-    return render_template("admin_login.html", next_url=next_url)
-
-
-@app.route("/staff/login", methods=["GET", "POST"])
-def staff_login():
-    next_url = request.args.get("next") or request.form.get("next") or url_for("index")
-    if request.method == "POST":
-        email = (request.form.get("email") or "").strip().lower()
-        password = request.form.get("password") or ""
-
-        db = get_db()
-        user = db.execute(
-            """
-            SELECT id, name, email, password_hash, role, is_verified
-            FROM users
-            WHERE email = ?
-            """,
-            (email,),
-        ).fetchone()
-
-        if (
-            user
-            and user["role"] in STAFF_ROLES
-            and user["is_verified"] == 1
-            and check_password_hash(user["password_hash"], password)
-        ):
-            session.clear()
-            session["user_id"] = user["id"]
-            session["user_name"] = user["name"]
-            session["user_role"] = user["role"]
-            flash(f"Logged in as {user['role'].upper()} ({user['name']}).", "success")
-            return redirect(next_url)
-
-        flash("Invalid email, password, or unauthorized staff/HOD/principal role.", "error")
-
-    return render_template("staff_login.html", next_url=next_url)
-
-
-@app.route("/login", methods=["GET", "POST"])
-def student_login():
-    next_url = request.args.get("next") or request.form.get("next") or url_for("index")
-    if request.method == "POST":
-        email = (request.form.get("email") or "").strip().lower()
-        password = request.form.get("password") or ""
-
-        db = get_db()
-        user = db.execute(
-            """
-            SELECT u.id, u.name, u.email, u.password_hash, u.role, u.course_id, u.semester, u.is_verified,
-                   c.code AS course_code
-            FROM users u
-            LEFT JOIN courses c ON u.course_id = c.id
-            WHERE u.email = ?
-            """,
-            (email,),
-        ).fetchone()
-
-        if (
-            user
-            and user["role"] == "student"
-            and user["is_verified"] == 1
-            and check_password_hash(user["password_hash"], password)
-        ):
-            session.clear()
-            session["user_id"] = user["id"]
-            session["user_name"] = user["name"]
-            session["user_role"] = "student"
-            session["course_id"] = user["course_id"]
-            session["course_code"] = user["course_code"]
-            session["semester"] = user["semester"]
-            flash(
-                f"Welcome {user['name']} ({user['course_code'] or ''} {user['semester'] or ''}).",
-                "success",
-            )
-            return redirect(next_url)
-
-        flash("Invalid student email/password or account not yet verified.", "error")
-
-    return render_template("student_login.html", next_url=next_url)
-
-
-@app.route("/logout", methods=["POST"])
-@app.route("/admin/logout", methods=["POST"])
-def logout():
-    session.clear()
-    flash("You have been logged out.", "success")
-    return redirect(url_for("index"))
-
-
-@app.route("/signup", methods=["GET", "POST"])
-def signup():
-    db = get_db()
-    courses = db.execute("SELECT * FROM courses ORDER BY code ASC").fetchall()
-
-    if request.method == "POST":
-        name = (request.form.get("name") or "").strip()
-        email = (request.form.get("email") or "").strip().lower()
-        password = request.form.get("password") or ""
-        course_id_raw = (request.form.get("course_id") or "").strip()
-        semester = (request.form.get("semester") or "").strip()
-
-        if (
-            not name
-            or not email
-            or len(password) < 6
-            or not course_id_raw.isdigit()
-            or semester not in SEMESTER_OPTIONS
-        ):
-            flash(
-                "Please enter your name, valid email, password (6+ chars), course, and semester.",
-                "error",
-            )
-            return render_template(
-                "signup.html",
-                courses=courses,
-                name=name,
-                email=email,
-                selected_course_id=course_id_raw,
-                selected_semester=semester,
-            )
-
-        course_id = int(course_id_raw)
-        otp_code, expires_at = generate_otp()
-        pw_hash = generate_password_hash(password)
-
-        existing = db.execute(
-            "SELECT id, is_verified FROM users WHERE email = ?", (email,)
-        ).fetchone()
-
-        if existing and existing["is_verified"] == 1:
-            flash("An account with this email is already verified.", "error")
-            return render_template("signup.html", courses=courses, name=name, email=email)
-
-        try:
-            if existing:
-                db.execute(
-                    """
-                    UPDATE users
-                    SET name = ?, password_hash = ?, course_id = ?, semester = ?, otp_code = ?, otp_expires_at = ?
-                    WHERE id = ?
-                    """,
-                    (name, pw_hash, course_id, semester, otp_code, expires_at, existing["id"]),
-                )
-            else:
-                db.execute(
-                    """
-                    INSERT INTO users (name, email, password_hash, role, course_id, semester, is_verified, otp_code, otp_expires_at)
-                    VALUES (?, ?, ?, 'student', ?, ?, 0, ?, ?)
-                    """,
-                    (name, email, pw_hash, course_id, semester, otp_code, expires_at),
-                )
-            db.commit()
-            send_otp_email(email, name, otp_code)
-        except Exception as exc:
-            flash(f"Could not send verification email: {exc}", "error")
-            return render_template("signup.html", courses=courses, name=name, email=email)
-
-        session["pending_email"] = email
-        flash("We sent a 6-digit verification code to your email.", "success")
-        return redirect(url_for("verify_otp"))
-
-    return render_template("signup.html", courses=courses)
-
-
-@app.route("/verify-otp", methods=["GET", "POST"])
-def verify_otp():
-    email = session.get("pending_email")
-    if not email:
-        flash("Please complete the signup form first.", "error")
-        return redirect(url_for("signup"))
-
-    if request.method == "POST":
-        entered_otp = (request.form.get("otp") or "").strip()
-        db = get_db()
-        user = db.execute(
-            """
-            SELECT u.id, u.name, u.email, u.role, u.course_id, u.semester, u.otp_code, u.otp_expires_at,
-                   c.code AS course_code
-            FROM users u
-            LEFT JOIN courses c ON u.course_id = c.id
-            WHERE u.email = ?
-            """,
-            (email,),
-        ).fetchone()
-
-        now = int(time.time())
-        if not user or not user["otp_code"] or not user["otp_expires_at"]:
-            flash("No active verification code found. Request a new code.", "error")
-            return render_template("verify_otp.html", email=email)
-
-        if now > int(user["otp_expires_at"]):
-            flash("Verification code has expired. Click Resend Code for a new one.", "error")
-            return render_template("verify_otp.html", email=email)
-
-        if not secrets.compare_digest(entered_otp, str(user["otp_code"])):
-            flash("Invalid verification code. Please check and try again.", "error")
-            return render_template("verify_otp.html", email=email)
-
-        db.execute(
-            "UPDATE users SET is_verified = 1, otp_code = NULL, otp_expires_at = NULL WHERE id = ?",
-            (user["id"],),
-        )
-        db.commit()
-
-        session.clear()
-        session["user_id"] = user["id"]
-        session["user_name"] = user["name"]
-        session["user_role"] = user["role"]
-        session["course_id"] = user["course_id"]
-        session["course_code"] = user["course_code"]
-        session["semester"] = user["semester"]
-        flash("Email verified! Your student account is now active.", "success")
-        return redirect(url_for("index"))
-
-    return render_template("verify_otp.html", email=email)
-
-
-@app.route("/resend-otp", methods=["POST"])
-def resend_otp():
-    email = session.get("pending_email")
-    if not email:
-        return redirect(url_for("signup"))
-
-    db = get_db()
-    user = db.execute(
-        "SELECT id, name, is_verified FROM users WHERE email = ?", (email,)
-    ).fetchone()
-    if not user or user["is_verified"] == 1:
-        return redirect(url_for("signup"))
-
-    otp_code, expires_at = generate_otp()
-    try:
-        db.execute(
-            "UPDATE users SET otp_code = ?, otp_expires_at = ? WHERE id = ?",
-            (otp_code, expires_at, user["id"]),
-        )
-        db.commit()
-        send_otp_email(email, user["name"], otp_code)
-        flash("A new 6-digit verification code has been sent.", "success")
-    except Exception as exc:
-        flash(f"Failed to resend verification code: {exc}", "error")
-
-    return redirect(url_for("verify_otp"))
 
 
 @app.route("/manage-staff", methods=["GET", "POST"])
@@ -710,7 +1057,10 @@ def manage_staff():
         role = (request.form.get("role") or "").strip().lower()
 
         if not name or not email or len(password) < 6 or role not in STAFF_ROLES:
-            flash("Provide name, email, password (6+ chars), and valid role (staff/hod/principal).", "error")
+            flash(
+                "Provide Name, Email, Password (6+ chars), and Role (staff / hod / principal).",
+                "error",
+            )
         else:
             pw_hash = generate_password_hash(password)
             db.execute(
@@ -726,11 +1076,19 @@ def manage_staff():
                 (name, email, pw_hash, role),
             )
             db.commit()
-            flash(f"Saved {role.upper()} account for {name} ({email}).", "success")
+            flash(
+                f"Saved {role.upper()} account ({name} — {email}).",
+                "success",
+            )
             return redirect(url_for("manage_staff"))
 
     staff_list = db.execute(
-        "SELECT id, name, email, role FROM users WHERE role IN ('staff', 'hod', 'principal') ORDER BY role, name"
+        """
+        SELECT id, name, email, role
+        FROM users
+        WHERE role IN ('staff', 'hod', 'principal')
+        ORDER BY role ASC, name ASC
+        """
     ).fetchall()
     return render_template("manage_staff.html", staff_list=staff_list)
 
@@ -746,7 +1104,7 @@ def add_course():
         total_semesters = int(total_sem_raw) if total_sem_raw.isdigit() else 6
 
         if not code or not name:
-            flash("Course code (e.g., BCA, BSc) and course name are required.", "error")
+            flash("Course code and course name are required.", "error")
         else:
             try:
                 db.execute(
@@ -786,9 +1144,9 @@ def add_subject():
             )
             db.commit()
             flash(f"Subject '{name}' ({semester}) added.", "success")
-            return redirect(url_for("index"))
+            return redirect(url_for("pyq_hub"))
         except sqlite3.IntegrityError:
-            flash("That subject already exists for the selected course and semester.", "error")
+            flash("That subject already exists for this course and semester.", "error")
 
     return render_template("add_subject.html", courses=courses)
 
@@ -802,7 +1160,7 @@ def edit_subject(subject_id: int):
 
     if not subject:
         flash("Subject not found.", "error")
-        return redirect(url_for("index"))
+        return redirect(url_for("pyq_hub"))
 
     if request.method == "POST":
         course_id_raw = (request.form.get("course_id") or "").strip()
@@ -825,9 +1183,9 @@ def edit_subject(subject_id: int):
             )
             db.commit()
             flash(f"Subject '{name}' updated.", "success")
-            return redirect(url_for("index"))
+            return redirect(url_for("pyq_hub"))
         except sqlite3.IntegrityError:
-            flash("Another subject with that name already exists in this course and semester.", "error")
+            flash("Duplicate subject for that course and semester.", "error")
 
     return render_template("edit_subject.html", subject=subject, courses=courses)
 
@@ -855,12 +1213,12 @@ def create_notice():
             semester = None
         elif audience_type == "COURSE":
             if not course_id:
-                flash("Please select a course for course-level notices.", "error")
+                flash("Select a course for course-level notices.", "error")
                 return render_template("create_notice.html", courses=courses)
             semester = None
         elif audience_type == "COURSE_SEM":
             if not course_id or semester not in SEMESTER_OPTIONS:
-                flash("Please select both a course and a semester.", "error")
+                flash("Select both a course and a semester.", "error")
                 return render_template("create_notice.html", courses=courses)
         else:
             audience_type = "ALL"
@@ -885,7 +1243,7 @@ def create_notice():
             ),
         )
         db.commit()
-        flash("Notice published successfully.", "success")
+        flash("Notice published.", "success")
         return redirect(url_for("index"))
 
     return render_template("create_notice.html", courses=courses)
@@ -920,7 +1278,7 @@ def add_resource():
         has_file = bool(uploaded_file and uploaded_file.filename)
         has_url = bool(resource_url)
         if not has_file and not has_url:
-            flash("Please upload a file OR paste a direct PDF link (GitHub/Drive/Supabase).", "error")
+            flash("Please upload a file OR paste a direct PDF link.", "error")
             return render_template("add_resource.html", subjects=subjects)
 
         subject_row = db.execute(
@@ -936,10 +1294,7 @@ def add_resource():
 
         if has_file:
             if not allowed_file(uploaded_file.filename):
-                flash(
-                    "Unsupported file type. Allowed: PDF, PNG, JPG, JPEG, WEBP, DOC, DOCX, PPT, PPTX, TXT.",
-                    "error",
-                )
+                flash("Unsupported file type.", "error")
                 return render_template("add_resource.html", subjects=subjects)
 
             clean_original = secure_filename(uploaded_file.filename) or "resource_file"
@@ -974,13 +1329,14 @@ def add_resource():
         )
         db.commit()
 
-        flash("Resource added successfully!", "success")
-        return redirect(url_for("index"))
+        flash("Resource added to PYQ Hub!", "success")
+        return redirect(url_for("pyq_hub"))
 
     return render_template("add_resource.html", subjects=subjects)
 
 
 @app.route("/upvote/<int:resource_id>", methods=["POST"])
+@login_required
 def upvote_resource(resource_id: int):
     db = get_db()
     db.execute(
@@ -988,7 +1344,7 @@ def upvote_resource(resource_id: int):
         (resource_id,),
     )
     db.commit()
-    return redirect(request.referrer or url_for("index"))
+    return redirect(request.referrer or url_for("pyq_hub"))
 
 
 @app.route("/delete/<int:resource_id>", methods=["POST"])
@@ -1013,16 +1369,17 @@ def delete_resource(resource_id: int):
     else:
         flash("Resource not found.", "error")
 
-    return redirect(request.referrer or url_for("index"))
+    return redirect(request.referrer or url_for("pyq_hub"))
 
 
 @app.route("/files/<path:filename>")
+@login_required
 def serve_file(filename: str):
     safe_name = os.path.basename(filename)
     full_path = os.path.join(app.config["UPLOAD_FOLDER"], safe_name)
     if not os.path.isfile(full_path):
         flash("Requested file was not found.", "error")
-        return redirect(url_for("index"))
+        return redirect(url_for("pyq_hub"))
 
     as_download = request.args.get("download") == "1"
     return send_from_directory(
